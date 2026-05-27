@@ -13,7 +13,7 @@ export { StateStore } from './state-store.js'
 
 // Agent types
 export { AgentResult } from './types/agent.js'
-export type { AgentConfig, ToolList, ToolExecutorStrategy } from './agent/agent.js'
+export type { AgentConfig, CloneOptions, ToolList, ToolExecutorStrategy } from './agent/agent.js'
 export type { AgentAsToolOptions } from './agent/agent-as-tool.js'
 export type { ToolCaller, ToolCallerProxy, ToolHandle, DirectToolCallOptions } from './agent/tool-caller.js'
 export type { InvocationState, InvokeArgs, InvokeOptions, LocalAgent } from './types/agent.js'
@@ -283,6 +283,7 @@ export {
   type McpConnectionState,
   McpClient,
 } from './mcp.js'
+export { McpTool, type McpToolConfig } from './tools/mcp-tool.js'
 export { type McpServerConfig } from './mcp-config.js'
 export type { ElicitationCallback, ElicitationContext } from './types/elicitation.js'
 

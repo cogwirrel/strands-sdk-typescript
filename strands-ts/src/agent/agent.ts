@@ -229,6 +229,31 @@ const DEFAULT_AGENT_NAME = 'Strands Agent'
 /** Default identifier assigned to agents when none is provided. */
 const DEFAULT_AGENT_ID = 'agent'
 
+/**
+ * Options for {@link Agent.clone}.
+ */
+export type CloneOptions = {
+  /**
+   * Overrides applied on top of the template's original {@link AgentConfig}.
+   * `messages` defaults to `[]` and `printer` defaults to `false` regardless
+   * of the template; `sessionManager` and `conversationManager` are not
+   * inherited and must be passed explicitly if needed.
+   */
+  overrides?: Omit<AgentConfig, 'plugins' | 'sessionManager' | 'conversationManager'> & {
+    sessionManager?: SessionManager
+    conversationManager?: ConversationManager
+  }
+  /** Plugins appended to the template's original plugins. */
+  additionalPlugins?: Plugin[]
+  /**
+   * When `true`, copy the template's current `appState` and `modelState`
+   * into the clone. Defaults to `false` (clone starts from the template's
+   * constructor-time state). Mutually exclusive with explicit
+   * `overrides.appState` / `overrides.modelState`.
+   */
+  copyState?: boolean
+}
+
 /** Result returned by tool-execution generators, threading the AfterToolsEvent back to the main loop. */
 type ToolsExecutionResult = { message: Message; afterToolsEvent: AfterToolsEvent }
 
@@ -310,11 +335,18 @@ export class Agent implements LocalAgent, InvokableAgent {
   /** Direct tool caller — created via {@link ToolCaller.create} factory. */
   private readonly _toolCaller: ToolCallerProxy
 
+  /** Shallow copy of the {@link AgentConfig} passed to the constructor; replayed by {@link Agent.clone}. */
+  private readonly _originalConfig: AgentConfig
+
   /**
    * Creates an instance of the Agent.
    * @param config - The configuration for the agent.
    */
   constructor(config?: AgentConfig) {
+    // Shallow copy so caller mutations to the config object don't leak into clones;
+    // nested references (model, tools, plugins, etc.) are intentionally shared.
+    this._originalConfig = { ...config }
+
     // Initialize public fields
     this.messages = (config?.messages ?? []).map((msg) => (msg instanceof Message ? msg : Message.fromMessageData(msg)))
     this.appState = new StateStore(config?.appState)
@@ -831,6 +863,76 @@ export class Agent implements LocalAgent, InvokableAgent {
    */
   public loadSnapshot(snapshot: Snapshot): void {
     loadSnapshotInternal(this, snapshot)
+  }
+
+  /**
+   * Returns an independent {@link Agent} configured the same as this one,
+   * but with its own messages, state stores, hook registry, conversation
+   * manager, and abort controller. Intended for per-thread / per-tenant
+   * use, where a long-lived "template" agent is constructed once and each
+   * request gets a fresh clone whose state cannot leak back.
+   *
+   * The model, tools (including unconnected `McpClient`s), system prompt,
+   * plugins, interventions, and retry strategy are shared by reference.
+   * Hook callbacks added at runtime via {@link Agent.addHook} are not
+   * propagated; plugin-supplied hooks are reinstalled by each plugin's
+   * `initAgent` on the clone. `sessionManager` and `conversationManager`
+   * are not inherited — pass them via `overrides` if needed. When multiple
+   * agents share an `McpClient`, only the most recently initialized agent
+   * receives runtime tool-list updates because `McpClient.onToolsChanged`
+   * is a single-slot setter.
+   *
+   * @param options - Optional overrides, additional plugins, and state-copy flag
+   * @returns A new Agent independent of this one
+   *
+   * @example
+   * ```typescript
+   * const template = new Agent({
+   *   model: new BedrockModel({ modelId: 'anthropic.claude-sonnet-4-5-v2:0' }),
+   *   tools: [searchTool, mcpClient],
+   *   plugins: [new TelemetryPlugin()],
+   * })
+   *
+   * function handleRequest(req: Request): Agent {
+   *   return template.clone({ overrides: { id: `agent-${req.threadId}` } })
+   * }
+   * ```
+   */
+  public clone(options: CloneOptions = {}): Agent {
+    const overrides = options.overrides ?? {}
+
+    if (options.copyState && (overrides.appState !== undefined || overrides.modelState !== undefined)) {
+      throw new Error(
+        'clone(): pass either `copyState: true` or explicit `overrides.appState` / `overrides.modelState`, not both.'
+      )
+    }
+
+    const config: AgentConfig = {
+      ...this._originalConfig,
+      ...overrides,
+      messages: overrides.messages ?? [],
+      printer: overrides.printer ?? false,
+      plugins: [...(this._originalConfig.plugins ?? []), ...(options.additionalPlugins ?? [])],
+    }
+
+    // Session and conversation managers are never inherited; constructor installs defaults.
+    if (overrides.sessionManager !== undefined) {
+      config.sessionManager = overrides.sessionManager
+    } else {
+      delete config.sessionManager
+    }
+    if (overrides.conversationManager !== undefined) {
+      config.conversationManager = overrides.conversationManager
+    } else {
+      delete config.conversationManager
+    }
+
+    if (options.copyState) {
+      config.appState = this.appState.getAll()
+      config.modelState = this.modelState.getAll()
+    }
+
+    return new Agent(config)
   }
 
   /**
