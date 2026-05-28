@@ -243,8 +243,14 @@ export type CloneOptions = {
     sessionManager?: SessionManager
     conversationManager?: ConversationManager
   }
-  /** Plugins appended to the template's original plugins. */
-  additionalPlugins?: Plugin[]
+  /**
+   * Plugins appended to the template's original plugins. Each entry may be a
+   * `Plugin` instance (shared across clones) or a `() => Plugin` factory invoked
+   * once per clone to build a fresh instance. Use the factory form for plugins
+   * that hold per-agent state (counters, debounce timers, in-flight buffers) —
+   * sharing one instance across concurrent clones would let their state collide.
+   */
+  additionalPlugins?: Array<Plugin | (() => Plugin)>
   /**
    * When `true`, copy the template's current `appState` and `modelState`
    * into the clone. Defaults to `false` (clone starts from the template's
@@ -318,6 +324,7 @@ export class Agent implements LocalAgent, InvokableAgent {
   private readonly _interventionRegistry: InterventionRegistry
   private _toolRegistry: ToolRegistry
   private _mcpClients: McpClient[]
+  private _mcpToolsChangedDisposers: Array<() => void> = []
   private _initialized: boolean
   private _isInvoking: boolean = false
   private _abortController = new AbortController()
@@ -424,8 +431,11 @@ export class Agent implements LocalAgent, InvokableAgent {
     // Store structured output schema
     this._structuredOutputSchema = config?.structuredOutputSchema
 
-    // Initialize tracer - OTEL returns no-op tracer if not configured
-    this._tracer = new Tracer(config?.traceAttributes)
+    // Initialize tracer - OTEL returns no-op tracer if not configured.
+    // Defensive shallow copy so a mutation on the caller's traceAttributes object
+    // does not leak between the template and its clones (clones share the same
+    // _originalConfig.traceAttributes reference).
+    this._tracer = new Tracer(config?.traceAttributes ? { ...config.traceAttributes } : undefined)
 
     // Initialize meter for local metrics accumulation
     this._meter = new Meter()
@@ -476,15 +486,19 @@ export class Agent implements LocalAgent, InvokableAgent {
       return
     }
 
-    // Initialize MCP clients and register their tools
+    // Initialize MCP clients and register their tools.
+    // Use addToolsChangedListener (multi-listener) rather than the legacy single-slot
+    // setter so a client shared across multiple agents — e.g. per-thread clones —
+    // delivers updates to every agent's registry, not just the most recent.
     await Promise.all(
       this._mcpClients.map(async (client) => {
         const tools = await client.listTools()
         this._toolRegistry.add(tools)
-        client.onToolsChanged = (oldTools, newTools): void => {
+        const dispose = client.addToolsChangedListener((oldTools, newTools): void => {
           oldTools.forEach((name) => this._toolRegistry.remove(name))
           this._toolRegistry.addOrReplace(newTools)
-        }
+        })
+        this._mcpToolsChangedDisposers.push(dispose)
       })
     )
 
@@ -878,9 +892,16 @@ export class Agent implements LocalAgent, InvokableAgent {
    * propagated; plugin-supplied hooks are reinstalled by each plugin's
    * `initAgent` on the clone. `sessionManager` and `conversationManager`
    * are not inherited — pass them via `overrides` if needed. When multiple
-   * agents share an `McpClient`, only the most recently initialized agent
-   * receives runtime tool-list updates because `McpClient.onToolsChanged`
-   * is a single-slot setter.
+   * agents share an `McpClient`, each agent registers its own listener via
+   * {@link McpClient.addToolsChangedListener}, so every clone receives
+   * runtime tool-list updates.
+   *
+   * **Retry strategy.** A caller-supplied `retryStrategy` is captured in
+   * the template's config and would otherwise be shared by reference across
+   * clones — concurrent retries on different threads would corrupt each
+   * other's backoff state. Pass `overrides.retryStrategy: new YourStrategy()`
+   * per clone (or omit the field entirely to use the default, which is
+   * constructed fresh on every `Agent` instance).
    *
    * @param options - Optional overrides, additional plugins, and state-copy flag
    * @returns A new Agent independent of this one
@@ -912,7 +933,10 @@ export class Agent implements LocalAgent, InvokableAgent {
       ...overrides,
       messages: overrides.messages ?? [],
       printer: overrides.printer ?? false,
-      plugins: [...(this._originalConfig.plugins ?? []), ...(options.additionalPlugins ?? [])],
+      plugins: [
+        ...(this._originalConfig.plugins ?? []),
+        ...(options.additionalPlugins ?? []).map((p) => (typeof p === 'function' ? p() : p)),
+      ],
     }
 
     // Session and conversation managers are never inherited; constructor installs defaults.

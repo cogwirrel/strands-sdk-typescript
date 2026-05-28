@@ -647,6 +647,73 @@ describe('MCP Integration', () => {
       expect(warnSpy).toHaveBeenCalledWith(expect.stringContaining('failed to refresh tools'))
     })
 
+    it('invokes every listener registered via addToolsChangedListener', async () => {
+      sdkClientMock.listTools.mockResolvedValue({
+        tools: [{ name: 'tool_a', description: 'A', inputSchema: {} }],
+      })
+      await client.listTools()
+
+      const a = vi.fn()
+      const b = vi.fn()
+      client.addToolsChangedListener(a)
+      client.addToolsChangedListener(b)
+
+      sdkClientMock.listTools.mockResolvedValue({
+        tools: [{ name: 'tool_b', description: 'B', inputSchema: {} }],
+      })
+
+      triggerToolsChanged()
+      await vi.waitFor(() => expect(a).toHaveBeenCalled())
+
+      expect(a).toHaveBeenCalledWith(['tool_a'], expect.any(Array))
+      expect(b).toHaveBeenCalledWith(['tool_a'], expect.any(Array))
+    })
+
+    it('disposer returned by addToolsChangedListener removes that listener only', async () => {
+      sdkClientMock.listTools.mockResolvedValue({
+        tools: [{ name: 'tool_a', description: 'A', inputSchema: {} }],
+      })
+      await client.listTools()
+
+      const a = vi.fn()
+      const b = vi.fn()
+      const disposeA = client.addToolsChangedListener(a)
+      client.addToolsChangedListener(b)
+      disposeA()
+
+      sdkClientMock.listTools.mockResolvedValue({
+        tools: [{ name: 'tool_b', description: 'B', inputSchema: {} }],
+      })
+
+      triggerToolsChanged()
+      await vi.waitFor(() => expect(b).toHaveBeenCalled())
+
+      expect(a).not.toHaveBeenCalled()
+      expect(b).toHaveBeenCalledWith(['tool_a'], expect.any(Array))
+    })
+
+    it('legacy onToolsChanged setter coexists with addToolsChangedListener', async () => {
+      sdkClientMock.listTools.mockResolvedValue({
+        tools: [{ name: 'tool_a', description: 'A', inputSchema: {} }],
+      })
+      await client.listTools()
+
+      const legacy = vi.fn()
+      const modern = vi.fn()
+      client.onToolsChanged = legacy
+      client.addToolsChangedListener(modern)
+
+      sdkClientMock.listTools.mockResolvedValue({
+        tools: [{ name: 'tool_b', description: 'B', inputSchema: {} }],
+      })
+
+      triggerToolsChanged()
+      await vi.waitFor(() => expect(legacy).toHaveBeenCalled())
+
+      expect(legacy).toHaveBeenCalledWith(['tool_a'], expect.any(Array))
+      expect(modern).toHaveBeenCalledWith(['tool_a'], expect.any(Array))
+    })
+
     it('coalesces notifications received during an in-flight refresh into one extra refresh', async () => {
       sdkClientMock.listTools.mockResolvedValue({
         tools: [{ name: 'tool_a', description: 'A', inputSchema: {} }],

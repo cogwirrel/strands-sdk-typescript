@@ -165,7 +165,7 @@ describe('Agent.clone()', () => {
         client,
       })
       vi.spyOn(client, 'listTools').mockResolvedValue([fakeMcpTool])
-      vi.spyOn(McpClient.prototype, 'onToolsChanged', 'set').mockImplementation(() => {})
+      vi.spyOn(McpClient.prototype, 'addToolsChangedListener').mockImplementation(() => () => {})
 
       const template = new Agent({
         model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'ok' }),
@@ -210,6 +210,21 @@ describe('Agent.clone()', () => {
       await collectGenerator(clone.stream('hello'))
       expect(initAgentSpy1).toHaveBeenCalledTimes(1)
       expect(initAgentSpy2).toHaveBeenCalledTimes(1)
+    })
+
+    it('additionalPlugins factories are invoked once per clone', async () => {
+      const factory = vi.fn(() => ({ name: 'p', initAgent: vi.fn() }) satisfies Plugin)
+      const template = new Agent({
+        model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'ok' }),
+        printer: false,
+      })
+      const clone1 = template.clone({ additionalPlugins: [factory] })
+      const clone2 = template.clone({ additionalPlugins: [factory] })
+      await collectGenerator(clone1.stream('hi'))
+      await collectGenerator(clone2.stream('hi'))
+      expect(factory).toHaveBeenCalledTimes(2)
+      // Distinct instances were produced for each clone.
+      expect(factory.mock.results[0]!.value).not.toBe(factory.mock.results[1]!.value)
     })
   })
 

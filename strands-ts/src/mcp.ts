@@ -152,7 +152,7 @@ export class McpClient {
   private _tasksConfig: TasksConfig | undefined
   private _elicitationCallback: ElicitationCallback | undefined
   private _registeredToolNames = new Set<string>()
-  private _onToolsChanged: ((oldTools: string[], newTools: McpTool[]) => void) | undefined
+  private _toolsChangedListeners = new Set<(oldTools: string[], newTools: McpTool[]) => void>()
   private _refreshingTools = false
   private _pendingRefresh = false
 
@@ -346,14 +346,43 @@ export class McpClient {
   }
 
   /**
-   * Sets a callback invoked when the MCP server's tool list changes at runtime.
+   * Registers a listener invoked when the MCP server's tool list changes at runtime.
+   * Returns a disposer that removes the listener when called. Multiple listeners may be
+   * registered concurrently — every registered listener is invoked on each change. This
+   * is the supported API for sharing one client across multiple agents (e.g. per-thread
+   * clones), since each clone can register its own listener independently.
+   *
+   * @param listener - Handler receiving the previous tool names and the refreshed tool instances.
+   * @returns A function that removes the listener when called.
+   */
+  addToolsChangedListener(listener: (oldTools: string[], newTools: McpTool[]) => void): () => void {
+    this._toolsChangedListeners.add(listener)
+    return () => {
+      this._toolsChangedListeners.delete(listener)
+    }
+  }
+
+  /**
+   * Single-slot setter retained for backwards compatibility. Replaces any callback previously
+   * set via this setter, but does not affect listeners registered via {@link addToolsChangedListener}.
+   * Prefer {@link addToolsChangedListener} when one client is shared across multiple agents —
+   * the setter is last-wins and silently drops earlier callbacks.
    *
    * @param callback - Handler receiving the previous tool names and the refreshed tool instances,
    *                   or undefined to remove the callback.
    */
   set onToolsChanged(callback: ((oldTools: string[], newTools: McpTool[]) => void) | undefined) {
-    this._onToolsChanged = callback
+    if (this._legacyOnToolsChanged) {
+      this._toolsChangedListeners.delete(this._legacyOnToolsChanged)
+      this._legacyOnToolsChanged = undefined
+    }
+    if (callback) {
+      this._toolsChangedListeners.add(callback)
+      this._legacyOnToolsChanged = callback
+    }
   }
+
+  private _legacyOnToolsChanged: ((oldTools: string[], newTools: McpTool[]) => void) | undefined
 
   private async _handleToolsChanged(): Promise<void> {
     if (this._refreshingTools) {
@@ -366,7 +395,9 @@ export class McpClient {
         this._pendingRefresh = false
         const oldTools = [...this._registeredToolNames]
         const newTools = await this.listTools()
-        this._onToolsChanged?.(oldTools, newTools)
+        for (const listener of this._toolsChangedListeners) {
+          listener(oldTools, newTools)
+        }
       } while (this._pendingRefresh)
     } catch (err) {
       logger.warn(

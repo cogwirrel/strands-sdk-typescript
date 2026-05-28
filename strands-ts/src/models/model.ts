@@ -203,6 +203,17 @@ export interface StreamAggregatedResult {
  * Model providers handle communication with LLM APIs and implement streaming
  * responses using async iterables.
  *
+ * **Re-entrancy contract.** A single `Model` instance is shared across every
+ * agent that references it — most notably across all per-thread clones produced
+ * by {@link Agent.clone}. Implementations MUST therefore be re-entrant: any
+ * mutable per-call state must be confined to the local scope of `stream()`,
+ * never stored on `this`. Configuration captured by the constructor and
+ * exposed via {@link Model.getConfig} is fine; per-invocation buffers,
+ * cursors, request IDs, or partial-response accumulators are not. In-tree
+ * providers (`BedrockModel`, etc.) follow this contract; custom providers
+ * that hold per-call instance state will deliver corrupted output when their
+ * model is shared across concurrent agents or threads.
+ *
  * @typeParam T - Model configuration type extending BaseModelConfig
  */
 export abstract class Model<T extends BaseModelConfig = BaseModelConfig> {

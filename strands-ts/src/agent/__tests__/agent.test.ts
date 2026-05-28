@@ -1890,7 +1890,7 @@ describe('normalizeToolUseNames', () => {
   })
 
   describe('MCP toolsChanged integration', () => {
-    it('removes old tools and adds new tools when onToolsChanged fires', async () => {
+    it('removes old tools and adds new tools when an MCP toolsChanged listener fires', async () => {
       const mcpClient = new McpClient({
         transport: { start: vi.fn(), send: vi.fn(), close: vi.fn() } as never,
       })
@@ -1901,9 +1901,13 @@ describe('normalizeToolUseNames', () => {
       ]
       vi.spyOn(mcpClient, 'listTools').mockResolvedValue(initialTools)
 
-      let capturedCallback: ((oldTools: string[], newTools: McpTool[]) => void) | undefined
-      const setterSpy = vi.spyOn(McpClient.prototype, 'onToolsChanged', 'set').mockImplementation((cb) => {
-        capturedCallback = cb
+      const capturedListeners: Array<(oldTools: string[], newTools: McpTool[]) => void> = []
+      const addListenerSpy = vi.spyOn(McpClient.prototype, 'addToolsChangedListener').mockImplementation((listener) => {
+        capturedListeners.push(listener)
+        return () => {
+          const idx = capturedListeners.indexOf(listener)
+          if (idx >= 0) capturedListeners.splice(idx, 1)
+        }
       })
 
       const model = new MockMessageModel().addTurn({ type: 'textBlock', text: 'done' })
@@ -1911,19 +1915,51 @@ describe('normalizeToolUseNames', () => {
       await agent.initialize()
 
       expect(agent.tools.map((t) => t.name)).toEqual(['tool_a', 'tool_b'])
-      expect(capturedCallback).toBeDefined()
+      expect(capturedListeners).toHaveLength(1)
 
       const newTools = [
         new McpTool({ name: 'tool_b', description: 'B-updated', inputSchema: {}, client: mcpClient }),
         new McpTool({ name: 'tool_c', description: 'C', inputSchema: {}, client: mcpClient }),
       ]
 
-      capturedCallback!(['tool_a', 'tool_b'], newTools)
+      capturedListeners[0]!(['tool_a', 'tool_b'], newTools)
 
       expect(agent.tools.map((t) => t.name)).toEqual(['tool_b', 'tool_c'])
       expect(agent.tools.find((t) => t.name === 'tool_b')!.description).toBe('B-updated')
 
-      setterSpy.mockRestore()
+      addListenerSpy.mockRestore()
+    })
+
+    it('delivers tool-list updates to every agent sharing one McpClient', async () => {
+      const mcpClient = new McpClient({
+        transport: { start: vi.fn(), send: vi.fn(), close: vi.fn() } as never,
+      })
+
+      const initialTools = [new McpTool({ name: 'tool_a', description: 'A', inputSchema: {}, client: mcpClient })]
+      vi.spyOn(mcpClient, 'listTools').mockResolvedValue(initialTools)
+
+      const agent1 = new Agent({
+        model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'done' }),
+        tools: [mcpClient],
+      })
+      const agent2 = new Agent({
+        model: new MockMessageModel().addTurn({ type: 'textBlock', text: 'done' }),
+        tools: [mcpClient],
+      })
+      await agent1.initialize()
+      await agent2.initialize()
+
+      const refreshed = [new McpTool({ name: 'tool_b', description: 'B', inputSchema: {}, client: mcpClient })]
+      // Drive the underlying private dispatcher: every registered listener should fire.
+      const dispatch = (
+        mcpClient as unknown as {
+          _toolsChangedListeners: Set<(o: string[], n: McpTool[]) => void>
+        }
+      )._toolsChangedListeners
+      for (const listener of dispatch) listener(['tool_a'], refreshed)
+
+      expect(agent1.tools.map((t) => t.name)).toEqual(['tool_b'])
+      expect(agent2.tools.map((t) => t.name)).toEqual(['tool_b'])
     })
   })
 })
